@@ -1,0 +1,9 @@
+torch==2.2.1
+torchvision==0.17.1
+numpy>=1.24,<2
+Pillow>=9
+scipy>=1.10
+scikit-image>=0.20
+opencv-python-headless>=4.8,<4.12
+kmeans1d==0.4.0
+matplotlib>=3.7

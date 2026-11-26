@@ -1,0 +1,13 @@
+{
+  "source": "gtav",
+  "training_profile": "matched_pwpcl",
+  "white_private_mask": true,
+  "workers": 8,
+  "representation_epochs": 20,
+  "regularization_epochs": 3,
+  "class_uniform_pct": 0.5,
+  "class_uniform_tile": 1024,
+  "covariance_batches": 500,
+  "covariance_trials": 10,
+  "epoch_evaluation": true
+}
