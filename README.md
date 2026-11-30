@@ -75,11 +75,14 @@ the complete GTAV experiment can also be run in a separate output directory:
 python -u run_full_experiment.py --gpu 0 --output runs/gtav/experiment
 ```
 
-The GTAV preset uses 20 representation epochs followed by three regularization
+The GTAV preset uses 20 representation epochs followed by two regularization
 epochs. It updates class prototypes during representation learning and freezes
 them during regularization. Each stage starts its own optimizer and scheduler.
-Every epoch evaluates Cityscapes over fixed thresholds; regularization epochs
-also calibrate a source-derived threshold. Final evaluation covers Cityscapes,
+Training writes progress logs and a resumable checkpoint at the end of each epoch.
+The GTAV model collects ISW statistics from source training pairs after warmup
+epoch 9 and applies the ISW loss from epoch 10 through epoch 20. After the second
+regularization epoch, the pipeline calibrates one source-derived threshold and
+performs the final target evaluation. Final evaluation covers Cityscapes,
 BDD100K and Mapillary. Target data is used only for evaluation.
 
 Individual stages are available through:
@@ -109,15 +112,17 @@ in full, without source-private covers.
 
 PW-PCL maintains one 1024-dimensional prototype per known class using EMA
 momentum 0.9. The pixel-wise contrastive objective uses cosine logits with
-temperature 0.1 and weight 0.1. Main prototypes stay frozen in stage two.
+temperature 0.1. The GTAV loss weight is 0.1 during warmup and 0.2 during
+regularization. Prototypes are frozen during regularization.
 
 OSReg pools one feature vector per image and semantic class from annotated
 source labels. Per-class queues contain up to 1000 features. The default GTAV
-profile averages the five largest cosine distances to same-class history and
-selects up to ten boundary seeds globally per batch. Each seed generates five
-Gaussian candidates with standard deviation 1;
-candidates with maximum prototype cosine similarity below 0.3 are retained.
-The outlier objective uses scale 10 and weight 0.1.
+preset averages the Euclidean distances to the five nearest same-class
+features in the queue and selects up to five seeds per class with the largest
+average distance. Each seed generates five Gaussian candidates with standard
+deviation 1.
+Candidates with maximum prototype cosine similarity below 0.3 are retained.
+The outlier objective uses scale 10 and weight 0.01 in the GTAV preset.
 
 The model uses output stride 8, 768-pixel crops, SGD learning rate 0.01,
 momentum 0.9, weight decay 0.0005, auxiliary CE weight 0.4, and ISW weight 0.6
@@ -139,21 +144,20 @@ python tools/calibrate.py --checkpoint runs/gtav/regularization/last.pth \
 
 python tools/evaluate.py --checkpoint runs/gtav/regularization/last.pth \
   --manifest data/cityscapes_val.json --calibration runs/gtav/calibration.json \
-  --thresholds 0 .05 .1 .15 .2 .25 .3 .4 .5 .6 .7 .8 1 \
   --output runs/gtav/cityscapes
 ```
 
 Results include Common mIoU, merged-private IoU, harmonic mean H, and the
 known-to-unknown error rate. Metrics use pooled confusion matrices and are
 reported as percentages. Both source presets use 13 known classes and six
-merged private classes. Ignore label is 255. Threshold sweeps are diagnostic;
-the reported threshold is selected using source calibration.
+merged private classes. Ignore label is 255.
 
 ## Checkpoints and logs
 
 Training writes `run_rank0.log`, the resolved configuration and `last.pth`.
-Epoch evaluations have their own checkpoint, metrics JSON/CSV, curves and log.
-Resume a stage with its original configuration and manifests:
+The final checkpoint, calibration result, metrics JSON/CSV and logs are
+written after the last regularization epoch. Resume a stage with its original
+configuration and manifests:
 
 ```bash
 CUDA_VISIBLE_DEVICES=0 python tools/train.py --config configs/gtav_r50.json \

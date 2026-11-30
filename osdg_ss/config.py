@@ -20,13 +20,16 @@ DEFAULTS = dict(
     optimizer_momentum=0.9,
     poly_power=0.9,
     proto_weight=0.1,
+    regularization_proto_weight=None,
     pcl_implementation="pw_pcl",
     osreg_weight=0.1,
+    log_outlier_scores=False,
     auxiliary_weight=0.4,
     proto_temperature=0.1,
     proto_momentum=0.9,
     use_pcl=True,
     use_osreg=True,
+    osreg_implementation="nearest_euclidean",
     queue_size=1000,
     knn_k=5,
     boundary_samples=5,
@@ -46,31 +49,12 @@ DEFAULTS = dict(
     isw_start_epoch=9,
     covariance_batches=100,
     covariance_trials=1,
-    historical_wtloss_active_after_epoch=8,
+    isw_activation_epoch=9,
     clusters=3,
     imagenet=True,
     freeze_bn=False,
     known_acceptance=0.98,
     calibration_pixels_per_image=50000,
-    epoch_evaluation=False,
-    evaluation_thresholds=[
-        0,
-        0.05,
-        0.1,
-        0.14,
-        0.15,
-        0.2,
-        0.25,
-        0.3,
-        0.33,
-        0.35,
-        0.4,
-        0.5,
-        0.6,
-        0.7,
-        0.8,
-        1,
-    ],
 )
 
 
@@ -83,6 +67,8 @@ def load_config(path, overrides=None):
     cfg.update({k: v for k, v in (overrides or {}).items() if v is not None})
     if cfg["training_profile"] not in ("paper", "matched_pwpcl"):
         raise ValueError("Unknown training profile")
+    if cfg["osreg_implementation"] != "nearest_euclidean":
+        raise ValueError("OSReg requires Euclidean nearest-neighbor mining")
     if cfg["source"] not in ("gtav", "synthia"):
         raise ValueError("source must be gtav or synthia")
     if cfg["pcl_implementation"] != "pw_pcl":
@@ -109,4 +95,7 @@ def load_config(path, overrides=None):
         raise ValueError("Invalid sampling or perturbation parameters")
     if cfg["representation_epochs"] < 1 or cfg["regularization_epochs"] < 1:
         raise ValueError("Both training stages require at least one epoch")
+    for key in ("proto_weight", "regularization_proto_weight"):
+        if cfg[key] is not None and not 0 <= cfg[key] < float("inf"):
+            raise ValueError(f"Invalid {key}")
     return cfg

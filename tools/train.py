@@ -6,8 +6,6 @@ import logging
 from pathlib import Path
 import sys
 import time
-import shutil
-import subprocess
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
@@ -17,7 +15,6 @@ from torch.nn import functional as F
 from osdg_ss.config import load_config
 from osdg_ss.data import SegmentationDataset, fingerprint
 from osdg_ss.osreg import OutlierSynthesis
-from osdg_ss.matched_osreg import MatchedOutlierSynthesis
 from osdg_ss.runtime import (
     setup,
     log_to,
@@ -33,7 +30,6 @@ from osdg_ss.runtime import (
     validate_source_manifests,
     write_json,
     training_steps,
-    rng_state,
 )
 
 
@@ -110,11 +106,6 @@ def main():
     parser.add_argument(
         "--resume", help="Same-stage checkpoint; restore optimizer, queue and RNG"
     )
-    parser.add_argument(
-        "--legacy-initialize",
-        action="store_true",
-        help="Initialize weights and prototypes from a compatible older checkpoint format",
-    )
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
         "--max-steps",
@@ -122,17 +113,19 @@ def main():
         help="Override the optimization-step cap",
     )
     parser.add_argument("--limit-images", type=int)
-    parser.add_argument("--evaluation-limit-images", type=int)
+    parser.add_argument(
+        "--stop-after-steps", type=int, help="Stop after this many optimizer updates"
+    )
     parser.add_argument(
         "--stop-after-epochs",
         type=int,
         help="Stop after this many epochs at a resumable epoch boundary",
     )
     args = parser.parse_args()
+    if args.stop_after_steps is not None and args.stop_after_steps < 1:
+        parser.error("stop-after-steps must be positive")
     if args.limit_images is not None and args.limit_images < 1:
         parser.error("limit-images must be positive")
-    if args.evaluation_limit_images is not None and args.evaluation_limit_images < 1:
-        parser.error("evaluation-limit-images must be positive")
     if args.stop_after_epochs is not None and args.stop_after_epochs < 1:
         parser.error("stop-after-epochs must be positive")
     if args.initialize and args.resume:
@@ -140,10 +133,19 @@ def main():
     if args.stage == "regularization" and not (args.initialize or args.resume):
         parser.error("regularization requires a representation checkpoint")
     cfg = load_config(args.config, {"max_steps": args.max_steps})
+    proto_weight = cfg["proto_weight"]
+    if (
+        args.stage == "regularization"
+        and cfg["regularization_proto_weight"] is not None
+    ):
+        proto_weight = cfg["regularization_proto_weight"]
     matched = cfg["training_profile"] == "matched_pwpcl"
     validate_source_manifests(cfg, args.train_manifest, args.calibration_manifest)
     device, rank, world = setup(args.device, cfg["seed"])
     log_to(args.output, rank)
+    logging.info(
+        "PW-PCL weight=%.3f temperature=%.3f", proto_weight, cfg["proto_temperature"]
+    )
     if cfg["batch_size"] == 1 and not cfg["freeze_bn"] and world == 1:
         raise ValueError(
             "ASPP pooling BatchNorm needs batch_size >=2; use freeze_bn=true for batch_size=1"
@@ -152,7 +154,14 @@ def main():
     model, pcl = build(
         cfg, device, imagenet=cfg["imagenet"] and not (args.initialize or args.resume)
     )
-    osreg = MatchedOutlierSynthesis(cfg) if matched else OutlierSynthesis(cfg)
+    osreg = OutlierSynthesis(cfg)
+    if args.stage == "regularization":
+        logging.info(
+            "OSReg implementation=%s weight=%.3f sigma=%.3f",
+            "nearest_euclidean",
+            cfg["osreg_weight"],
+            cfg["noise_std"],
+        )
     dataset = SegmentationDataset(args.train_manifest, cfg, "train", args.limit_images)
     epoch_count = (
         cfg["representation_epochs"]
@@ -182,12 +191,9 @@ def main():
     step, start_epoch = 0, 0
     if args.initialize or args.resume:
         saved = read_checkpoint(args.resume or args.initialize)
-        if (
-            not args.legacy_initialize
-            and saved.get("config", {}).get("source") != cfg["source"]
-        ):
+        if saved.get("config", {}).get("source") != cfg["source"]:
             raise ValueError("Source domain differs from checkpoint")
-        load_weights(model_ref(model), pcl, saved, args.legacy_initialize)
+        load_weights(model_ref(model), pcl, saved)
         if "source_train_sha256" in saved:
             if saved["source_train_sha256"] != fingerprint(
                 args.train_manifest
@@ -204,7 +210,29 @@ def main():
                 raise ValueError("Resume requires the same --limit-images setting")
             if saved["stage"] != args.stage:
                 raise ValueError("Use --initialize to change training stages")
-            for key, value in saved["config"].items():
+            epoch_key = (
+                "representation_epochs"
+                if args.stage == "representation"
+                else "regularization_epochs"
+            )
+            saved_config = saved["config"]
+            saved_proto_weight = saved_config["proto_weight"]
+            if args.stage == "regularization":
+                override = saved_config.get("regularization_proto_weight")
+                if override is not None:
+                    saved_proto_weight = override
+            if proto_weight != saved_proto_weight:
+                raise ValueError(
+                    "Resume requires the same stage-specific PW-PCL weight"
+                )
+            for key, value in saved_config.items():
+                if key in ("proto_weight", "regularization_proto_weight"):
+                    continue
+                if key not in cfg:
+                    continue  # Older checkpoints may contain retired settings.
+                # The schedule check above already rejects extensions that change LR.
+                if key == epoch_key and cfg[key] >= value:
+                    continue
                 if cfg[key] != value:
                     raise ValueError(
                         f"Resume config mismatch: {key}; use original config"
@@ -251,8 +279,9 @@ def main():
     # Track synthetic supervision across batches between logging intervals.
     total_retained = 0
     synthesis_totals = dict(mask_features=0, seeds=0, candidates=0, retained=0)
+    step_limit = min(cfg["max_steps"], args.stop_after_steps or cfg["max_steps"])
     for epoch in range(start_epoch, epoch_count):
-        if step >= cfg["max_steps"]:
+        if step >= step_limit:
             break
         dataset.build_epoch(epoch)
         data = loader(dataset, cfg, True, rank, world, epoch)
@@ -262,7 +291,7 @@ def main():
             )
         ref = model_ref(model)
         use_isw = bool(ref.cov_matrix_layer) and (
-            epoch > cfg["historical_wtloss_active_after_epoch"]
+            epoch >= cfg["isw_activation_epoch"]
             if matched
             else args.stage == "regularization" or epoch >= cfg["isw_start_epoch"]
         )
@@ -277,7 +306,7 @@ def main():
             pcl.prototypes.clone() if args.stage == "regularization" else None
         )
         for batch_index, (images, labels, _) in enumerate(data):
-            if step >= cfg["max_steps"]:
+            if step >= step_limit:
                 break
             images, labels = images.to(device, non_blocking=True), labels.to(
                 device, non_blocking=True
@@ -315,7 +344,7 @@ def main():
                     for key in synthesis_totals:
                         synthesis_totals[key] += osreg.last_stats[key]
                 if matched:
-                    ref.matched_head_forward(output["features"], images.shape[-2:])
+                    ref.head_forward(output["features"], images.shape[-2:])
                 whitening = (
                     ref.whitening_loss(output["whitening"])
                     if use_isw
@@ -324,7 +353,7 @@ def main():
                 total = (
                     segmentation
                     + cfg["auxiliary_weight"] * auxiliary
-                    + cfg["proto_weight"] * proto
+                    + proto_weight * proto
                     + cfg["osreg_weight"] * outlier
                     + cfg["isw_weight"] * whitening
                 )
@@ -357,7 +386,7 @@ def main():
                 scheduler.step()
         if (
             matched
-            and epoch == cfg["historical_wtloss_active_after_epoch"]
+            and epoch + 1 == cfg["isw_activation_epoch"]
             and ref.cov_matrix_layer
         ):
             for trial in range(cfg["covariance_trials"]):
@@ -386,94 +415,14 @@ def main():
             world,
             training_limit_images=args.limit_images,
             schedule_steps=schedule_steps,
-            legacy_initialization=(
-                args.legacy_initialize
-                or bool(saved.get("legacy_initialization", False))
-                if args.initialize or args.resume
-                else False
-            ),
         )
         logging.info(
-            "Saved epoch=%d step=%d (%.1f seconds)",
+            "Saved epoch=%d step=%d completed_epoch=%s (%.1f seconds)",
             epoch + 1,
             step,
+            batch_index + 1 == len(data),
             time.monotonic() - start,
         )
-        if cfg["epoch_evaluation"]:
-            if world != 1:
-                raise ValueError(
-                    "Epoch evaluation currently supports a single training GPU"
-                )
-            epoch_folder = args.output / f"epoch_{epoch + 1:03d}"
-            epoch_folder.mkdir(parents=True, exist_ok=True)
-            epoch_checkpoint = epoch_folder / "model.pth"
-            shutil.copy2(args.output / "last.pth", epoch_checkpoint)
-            random_state = rng_state()
-            model.cpu()
-            pcl.cpu()
-            for state in optimizer.state.values():
-                for key, value in state.items():
-                    if torch.is_tensor(value):
-                        state[key] = value.cpu()
-            del (
-                output,
-                images,
-                labels,
-                feature_labels,
-                segmentation,
-                auxiliary,
-                proto,
-                outlier,
-                whitening,
-                total,
-            )
-            torch.cuda.empty_cache()
-            release_root = Path(__file__).resolve().parents[1]
-            calibration = epoch_folder / "calibration_pcrs.json"
-            limit_arguments = (
-                ["--limit-images", str(args.evaluation_limit_images)]
-                if args.evaluation_limit_images is not None
-                else []
-            )
-            try:
-                if args.stage == "regularization":
-                    subprocess.run(
-                        [
-                            sys.executable,
-                            str(release_root / "tools/calibrate.py"),
-                            "--checkpoint",
-                            str(epoch_checkpoint.resolve()),
-                            "--manifest",
-                            str(Path(args.calibration_manifest).resolve()),
-                            "--output",
-                            str(calibration.resolve()),
-                        ]
-                        + limit_arguments,
-                        check=True,
-                    )
-                command = [
-                    sys.executable,
-                    str(release_root / "tools/evaluate.py"),
-                    "--checkpoint",
-                    str(epoch_checkpoint.resolve()),
-                    "--manifest",
-                    str(release_root / "data/cityscapes_val.json"),
-                    "--thresholds",
-                    *map(str, cfg["evaluation_thresholds"]),
-                    "--output",
-                    str((epoch_folder / "cityscapes").resolve()),
-                ]
-                if args.stage == "regularization":
-                    command += ["--calibration", str(calibration.resolve())]
-                subprocess.run(command + limit_arguments, check=True)
-            finally:
-                model.to(device)
-                pcl.to(device)
-                for state in optimizer.state.values():
-                    for key, value in state.items():
-                        if torch.is_tensor(value):
-                            state[key] = value.to(device)
-                restore_rng(random_state)
         if args.stop_after_epochs and epoch - start_epoch + 1 >= args.stop_after_epochs:
             break
     logging.info("Training finished. Checkpoint: %s", args.output / "last.pth")

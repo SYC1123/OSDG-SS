@@ -218,6 +218,5 @@ def resnet50(pretrained=True, wt_layer=None, **kwargs):
         wt_layer = [0, 0, 0, 0, 0, 0, 0]
     model = ResNet(Bottleneck, [3, 4, 6, 3], wt_layer=wt_layer, **kwargs)
     if pretrained:
-        print("########### pretrained ##############")
         mynn.forgiving_state_restore(model, model_zoo.load_url(model_urls["resnet50"]))
     return model

@@ -4,10 +4,16 @@
   "white_private_mask": true,
   "workers": 8,
   "representation_epochs": 20,
-  "regularization_epochs": 3,
+  "regularization_epochs": 2,
   "class_uniform_pct": 0.5,
   "class_uniform_tile": 1024,
   "covariance_batches": 500,
   "covariance_trials": 10,
-  "epoch_evaluation": true
+  "proto_weight": 0.1,
+  "osreg_weight": 0.01,
+  "noise_std": 1.0,
+  "pcl_implementation": "pw_pcl",
+  "regularization_proto_weight": 0.2,
+  "osreg_implementation": "nearest_euclidean",
+  "log_outlier_scores": true
 }

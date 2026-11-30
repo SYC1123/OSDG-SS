@@ -5,11 +5,9 @@ from pathlib import Path
 import sys
 import logging
 import time
-import shlex
 from torch.utils.data import DataLoader
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from osdg_ss.config import load_config
 import numpy as np
 import torch
 from osdg_ss.data import SegmentationDataset, read_manifest, fingerprint
@@ -17,7 +15,6 @@ from osdg_ss.inference import acceptance_score
 from osdg_ss.runtime import (
     setup,
     log_to,
-    loader,
     build,
     read_checkpoint,
     load_weights,
@@ -48,25 +45,11 @@ def main():
     p.add_argument("--device", default="cuda")
     p.add_argument("--limit-images", type=int)
     p.add_argument("--workers", type=int, default=8)
-    p.add_argument(
-        "--legacy-config",
-        help="Explicit config for legacy model/prototype initialization",
-    )
     args = p.parse_args()
     if args.workers < 0:
         p.error("workers must be nonnegative")
     saved = read_checkpoint(args.checkpoint)
-    legacy = saved.get("format_version") != 1
-    if legacy and not args.legacy_config:
-        raise ValueError("Legacy calibration requires --legacy-config")
-    cfg = load_config(args.legacy_config) if legacy else saved["config"]
-    if legacy:
-        command = shlex.split(saved.get("command", ""))
-        if "--wt_layer" not in command:
-            raise ValueError("Legacy checkpoint has no verifiable wt_layer")
-        position = command.index("--wt_layer")
-        if list(map(int, command[position + 1 : position + 8])) != cfg["wt_layer"]:
-            raise ValueError("Legacy wt_layer mismatch")
+    cfg = saved["config"]
     device, rank, world = setup(args.device, cfg["seed"])
     args.acceptance = (
         cfg["known_acceptance"] if args.acceptance is None else args.acceptance
@@ -77,14 +60,12 @@ def main():
         raise ValueError("Calibration is deterministic single-process inference")
     log_to(args.output.parent)
     records = read_manifest(args.manifest)
-    if not legacy and {r["image"] for r in records} & set(
-        saved["source_train_image_ids"]
-    ):
+    if {r["image"] for r in records} & set(saved["source_train_image_ids"]):
         raise ValueError("Calibration images overlap checkpoint training images")
-    if not legacy and fingerprint(args.manifest) != saved["source_calibration_sha256"]:
+    if fingerprint(args.manifest) != saved["source_calibration_sha256"]:
         raise ValueError("Use the source calibration manifest declared during training")
     model, pcl = build(cfg, device, imagenet=False)
-    load_weights(model, pcl, saved, legacy=legacy)
+    load_weights(model, pcl, saved)
     model.eval()
     dataset = CheckedCalibration(args.manifest, cfg, "calibrate", args.limit_images)
     rng = np.random.default_rng(cfg["seed"])
@@ -161,8 +142,6 @@ def main():
         args.output,
         dict(
             threshold=threshold,
-            legacy_initialization=legacy,
-            historical_source_split_verified=not legacy,
             mode=args.mode,
             source=cfg["source"],
             target_known_acceptance=args.acceptance,
@@ -183,9 +162,6 @@ def main():
         threshold,
         (values >= threshold).mean(),
         len(excluded),
-    )
-    print(
-        f"{args.mode}: threshold={threshold:.8f}, sampled known acceptance={(values>=threshold).mean():.5f}"
     )
 
 

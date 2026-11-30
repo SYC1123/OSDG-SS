@@ -77,6 +77,7 @@ class OutlierSynthesis(nn.Module):
                 )
             )
         retained = 0
+        retained_score_mean = None
         loss = features.sum() * 0
         if candidates:
             proposals = torch.cat(candidates)
@@ -90,6 +91,8 @@ class OutlierSynthesis(nn.Module):
             if retained:
                 # softplus(a) == -log(1-sigmoid(a)), without cancellation.
                 loss = F.softplus(self.cfg["osreg_scale"] * maximum[keep]).mean()
+                if self.cfg.get("log_outlier_scores", False):
+                    retained_score_mean = maximum[keep].detach().mean().item()
         # Keep all ranks' queued references identical under torchrun.
         if torch.distributed.is_initialized():
             local = [(v.detach().cpu(), c) for v, c in zip(vectors, classes)]
@@ -106,6 +109,8 @@ class OutlierSynthesis(nn.Module):
             retained=retained,
             queued=sum(map(len, self.queues.values())),
         )
+        if retained_score_mean is not None:
+            self.last_stats["retained_score_mean"] = retained_score_mean
         return loss
 
     def queue_state(self):

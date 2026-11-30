@@ -159,7 +159,6 @@ def save_checkpoint(
     rank=0,
     world=1,
     training_limit_images=None,
-    legacy_initialization=False,
     schedule_steps=None,
 ):
     states = [None] * world
@@ -187,7 +186,6 @@ def save_checkpoint(
         rng=states,
         world_size=world,
         training_limit_images=training_limit_images,
-        legacy_initialization=legacy_initialization,
         source_train_manifest=str(Path(training_manifest).resolve()),
         source_calibration_manifest=str(Path(calibration_manifest).resolve()),
         source_train_sha256=fingerprint(training_manifest),
@@ -208,7 +206,7 @@ def read_checkpoint(path):
     return torch.load(path, map_location="cpu", weights_only=False)
 
 
-def load_weights(model, pcl, checkpoint, legacy=False):
+def load_weights(model, pcl, checkpoint):
     if (
         "prototype_learning" in checkpoint
         and checkpoint.get("config", {}).get("pcl_implementation") != "pw_pcl"
@@ -222,14 +220,6 @@ def load_weights(model, pcl, checkpoint, legacy=False):
     model.load_state_dict(state, strict=True)
     if "prototype_learning" in checkpoint:
         pcl.load_state_dict(checkpoint["prototype_learning"], strict=True)
-    elif legacy and "proto_feat_estimator" in checkpoint:
-        saved = checkpoint["proto_feat_estimator"]
-        pcl.prototypes.copy_(saved["Proto"].to(pcl.prototypes))
-        pcl.counts.copy_(saved["Amount"].to(pcl.counts))
-        pcl.frozen.fill_(saved.get("frozen", False))
-        logging.warning(
-            "Checkpoint initialization: source training provenance is not verified"
-        )
     else:
         raise ValueError("No prototype state in checkpoint")
     if "covariance" in checkpoint:

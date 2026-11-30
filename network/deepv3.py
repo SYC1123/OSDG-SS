@@ -111,7 +111,7 @@ class _AtrousSpatialPyramidPoolingModule(nn.Module):
 
 
 class DeepLabV3Plus(nn.Module):
-    """Original ResNet-50/OS8 architecture with the original checkpoint keys."""
+    """DeepLabV3+ with a ResNet-50 backbone and output stride 8."""
 
     def __init__(
         self,
@@ -242,7 +242,7 @@ class DeepLabV3Plus(nn.Module):
         ]
         return sum(values) / len(values)
 
-    def matched_head_forward(self, features, size):
+    def head_forward(self, features, size):
         return Upsample(self.final2(self.final1(features[:, :304])), size)
 
     @torch.no_grad()

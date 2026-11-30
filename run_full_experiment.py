@@ -60,9 +60,17 @@ def main():
             arguments += ["--initialize", output / "representation/last.pth"]
         run(arguments)
     checkpoint = output / "regularization/last.pth"
-    calibration = (
-        output
-        / f"regularization/epoch_{cfg['regularization_epochs']:03d}/calibration_pcrs.json"
+    calibration = output / "regularization" / "calibration_pcrs.json"
+    run(
+        [
+            ROOT / "tools/calibrate.py",
+            "--checkpoint",
+            checkpoint,
+            "--manifest",
+            calibration_manifest,
+            "--output",
+            calibration,
+        ]
     )
     for target in ["cityscapes", "bdd100k", "mapillary"]:
         run(
@@ -74,8 +82,6 @@ def main():
                 ROOT / "data" / f"{target}_val.json",
                 "--calibration",
                 calibration,
-                "--thresholds",
-                *cfg["evaluation_thresholds"],
                 "--output",
                 output / "evaluation" / target,
             ]
